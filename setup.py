@@ -2,7 +2,6 @@ from setuptools import setup, find_packages
 import os
 import platform
 import shutil
-import versioneer
 import sysconfig
 
 # Read the README file
@@ -11,8 +10,7 @@ with open('README.md', 'r', encoding='utf-8') as f:
 
 setup(
     name="optimrl",
-    version=versioneer.get_version(),
-    cmdclass=versioneer.get_cmdclass(),
+    version="1.0.2",
     author="Subashanan Nair",
     author_email="subaashnair12@gmail.com",
     description="Group Relative Policy Optimization for Efficient RL Training",
@@ -28,6 +26,6 @@ setup(
         'test': ['pytest>=6.0', 'flake8', 'isort', 'black'],
         'dev': ['pytest>=6.0', 'black', 'isort', 'flake8']
     },
-    python_requires=">=3.8",
+    python_requires=">=3.10",
     include_package_data=True
 )

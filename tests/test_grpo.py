@@ -1,5 +1,8 @@
 import numpy as np
 import pytest
+import torch
+import torch.nn as nn
+
 from optimrl.core import GRPO
 
 
@@ -65,9 +68,14 @@ def test_compute_loss_identical_policies(sample_batch):
     log_probs_new = sample_batch["log_probs_old"].copy()
 
     loss, grad = grpo.compute_loss(sample_batch, log_probs_new)
-    # The gradient should vanish (or be nearly zero).
-    grad_np = grad
-    assert np.all(np.abs(grad_np) < 1e-5)
+    # KL and its gradient are zero when the policies match, and the loss is the
+    # mean of centered advantages (~0). The per-sample gradient equals
+    # -advantage / B.
+    rewards_t = torch.as_tensor(sample_batch["rewards"], dtype=torch.float64)
+    advantages = (rewards_t - rewards_t.mean()) / (rewards_t.std() + 1e-8)
+    expected_grad = (-advantages / advantages.numel()).detach().numpy()
+    assert np.allclose(grad, expected_grad, rtol=1e-5, atol=1e-8)
+    assert abs(loss.item()) < 1e-5
 
     # Loss should be close to zero when policies are identical and rewards are standardized
     standardized_batch = sample_batch.copy()
@@ -189,7 +197,7 @@ def test_kl_penalty():
 
     # Check that with higher KL penalty, the loss magnitude is larger.
     assert abs(loss_high_kl.item()) > abs(loss_low_kl.item())
-    
+
     # Convert gradients to numpy arrays before computing means.
     grad_high_np = grad_high_kl
     grad_low_np = grad_low_kl
@@ -295,3 +303,157 @@ def test_batch_consistency():
     # Depending on numerical variability, you might relax the tolerance.
     assert loss_diff < 1e-3, f"Loss difference {loss_diff} should be < 1e-3"
 
+
+def test_loss_matches_for_row_and_column_log_probs():
+    """(B,) and (B, 1) inputs are the same sample and must not broadcast."""
+    grpo = GRPO(epsilon=0.2, beta=0.1)
+    rewards = np.array([-1.0, 1.0, 0.5], dtype=np.float64)
+    old = np.array([0.0, -0.2, 0.1], dtype=np.float64)
+    ref = np.array([0.0, 0.0, -0.1], dtype=np.float64)
+    new = np.array([0.0, 0.5, -0.3], dtype=np.float64)
+    batch_1d = {
+        "log_probs_old": old,
+        "log_probs_ref": ref,
+        "rewards": rewards,
+        "group_size": 3,
+    }
+    # Mix columns and rows: old/ref/rewards as columns, new as a row, and the reverse.
+    batch_col = {
+        "log_probs_old": old.reshape(3, 1),
+        "log_probs_ref": ref.reshape(3, 1),
+        "rewards": rewards.reshape(3, 1),
+        "group_size": 3,
+    }
+
+    loss_1d, grad_1d = grpo.compute_loss(batch_1d, new)
+    loss_col, grad_col = grpo.compute_loss(batch_col, new.reshape(3, 1))
+    loss_mixed, grad_mixed = grpo.compute_loss(batch_col, new)
+
+    assert grad_1d.shape == (3,)
+    assert grad_col.shape == (3, 1)
+    assert np.allclose(loss_1d.detach().numpy(), loss_col.detach().numpy())
+    assert np.allclose(loss_1d.detach().numpy(), loss_mixed.detach().numpy())
+    assert np.allclose(grad_1d, grad_col.reshape(-1))
+    assert np.allclose(grad_1d, grad_mixed)
+    assert np.max(np.abs(grad_1d)) > 1e-2
+
+
+def test_gradient_matches_hand_computed_reference():
+    """Tiny clipped example, differentiated by hand (not by autograd).
+
+    B = 2, epsilon = 0.2, beta = 0.1
+    log_probs_old = log_probs_ref = [0, 0]
+    log_probs_new = [0, 0.5]
+    rewards = [-1, 1]
+
+    Advantages use the unbiased standard deviation (torch.std default).
+    ratio = [1, exp(0.5)]. exp(0.5) > 1.2 and the second advantage is positive,
+    so sample 1 takes the clipped surrogate and its surrogate gradient is 0.
+    Sample 0 is inside the clip range. KL is exp(ref) * (ref - new)^2.
+    """
+    grpo = GRPO(epsilon=0.2, beta=0.1)
+    rewards = np.array([-1.0, 1.0], dtype=np.float64)
+    old = np.array([0.0, 0.0], dtype=np.float64)
+    ref = np.array([0.0, 0.0], dtype=np.float64)
+    new = np.array([0.0, 0.5], dtype=np.float64)
+    batch = {
+        "log_probs_old": old,
+        "log_probs_ref": ref,
+        "rewards": rewards,
+        "group_size": 2,
+    }
+
+    loss, grad = grpo.compute_loss(batch, new)
+
+    advantages = (rewards - rewards.mean()) / (np.std(rewards, ddof=1) + 1e-8)
+    ratio = np.exp(new - old)
+    clipped = np.clip(ratio, 1.0 - grpo.epsilon, 1.0 + grpo.epsilon)
+    unclipped_term = ratio * advantages
+    clipped_term = clipped * advantages
+    surrogate = np.minimum(unclipped_term, clipped_term)
+    # Inside the clip range the two terms match, and both depend on log-prob
+    # with the same derivative, so the min still contributes ratio * advantage.
+    # Outside it, a strictly smaller clipped term contributes 0.
+    d_surrogate = np.where(unclipped_term <= clipped_term, ratio * advantages, 0.0)
+    d_kl = -2.0 * np.exp(ref) * (ref - new)
+    batch_size = rewards.shape[0]
+    expected_grad = -d_surrogate / batch_size + grpo.beta * d_kl / batch_size
+    expected_loss = -surrogate.mean() + grpo.beta * np.mean(
+        np.exp(ref) * (ref - new) ** 2
+    )
+
+    assert np.max(np.abs(grad)) > 1e-2
+    assert np.allclose(grad, expected_grad, rtol=1e-6, atol=1e-8)
+    assert np.allclose(loss.detach().numpy(), expected_loss, rtol=1e-6, atol=1e-8)
+    # The positive-advantage sample is clipped: its gradient is only the KL term.
+    assert np.allclose(grad[1], grpo.beta * d_kl[1] / batch_size)
+
+
+def test_mismatched_batch_shapes_raise():
+    """Batch-size mismatches and non-column ranks are ValueError, not broadcasts."""
+    grpo = GRPO()
+    batch = {
+        "log_probs_old": np.zeros(3, dtype=np.float64),
+        "log_probs_ref": np.zeros(3, dtype=np.float64),
+        "rewards": np.ones(3, dtype=np.float64),
+        "group_size": 4,
+    }
+    with pytest.raises(ValueError, match="group_size"):
+        grpo.compute_loss(batch, np.zeros(3, dtype=np.float64))
+
+    batch["group_size"] = 3
+    with pytest.raises(ValueError, match=r"must have shape \(3,\) or \(3, 1\)"):
+        grpo.compute_loss(batch, np.zeros((3, 2), dtype=np.float64))
+
+    short_ref = batch.copy()
+    short_ref["log_probs_ref"] = np.zeros(2, dtype=np.float64)
+    with pytest.raises(ValueError, match="log_probs_ref"):
+        grpo.compute_loss(short_ref, np.zeros(3, dtype=np.float64))
+
+
+@pytest.mark.parametrize("column", [False, True])
+def test_train_step_increases_high_advantage_action_probability(column):
+    """One update should raise the probability of actions with positive advantage."""
+    torch.manual_seed(0)
+
+    class ToyPolicy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.action_logits = nn.Parameter(torch.zeros(2))
+
+        def forward(self, taken_actions):
+            log_probs = torch.log_softmax(self.action_logits, dim=0)[taken_actions]
+            if column:
+                log_probs = log_probs.unsqueeze(-1)
+            return log_probs
+
+    actions = torch.tensor([0, 0, 1, 1])
+    rewards = np.array([1.0, 1.0, -1.0, -1.0], dtype=np.float64)
+    policy = ToyPolicy()
+    optimizer = torch.optim.SGD(policy.parameters(), lr=1.0)
+    grpo = GRPO(epsilon=0.2, beta=0.01)
+
+    with torch.no_grad():
+        old = policy(actions).detach().cpu().numpy()
+        probs_before = torch.softmax(policy.action_logits, dim=0).clone()
+
+    batch = {
+        "log_probs_old": old,
+        "log_probs_ref": old.copy(),
+        "rewards": rewards.reshape(-1, 1) if column else rewards,
+        "group_size": 4,
+    }
+    loss, metrics = grpo.train_step(policy, optimizer, batch, actions)
+
+    probs_after = torch.softmax(policy.action_logits.detach(), dim=0)
+    # Action 0 was taken on the high-reward samples.
+    assert probs_after[0] > probs_before[0]
+    assert probs_after[1] < probs_before[1]
+    assert np.isfinite(loss)
+    assert set(metrics) == {
+        "loss",
+        "clip_fraction",
+        "policy_ratio_mean",
+        "policy_ratio_std",
+    }
+    assert np.isfinite(metrics["policy_ratio_mean"])

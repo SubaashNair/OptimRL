@@ -1,8 +1,6 @@
+from .agents import BaseAgent, ContinuousGRPOAgent, GRPOAgent, create_agent
 from .core import GRPO
-from .agents import create_agent, BaseAgent, GRPOAgent, ContinuousGRPOAgent
-from ._version import get_versions
 
-__all__ = ['GRPO', 'create_agent', 'BaseAgent', 'GRPOAgent', 'ContinuousGRPOAgent']
+__all__ = ["GRPO", "create_agent", "BaseAgent", "GRPOAgent", "ContinuousGRPOAgent"]
 
-__version__ = get_versions()["version"]
-del get_versions
+__version__ = "1.0.2"
