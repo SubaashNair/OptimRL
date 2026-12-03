@@ -26,6 +26,6 @@ setup(
         'test': ['pytest>=6.0', 'flake8', 'isort', 'black'],
         'dev': ['pytest>=6.0', 'black', 'isort', 'flake8']
     },
-    python_requires=">=3.8",
+    python_requires=">=3.10",
     include_package_data=True
 )
